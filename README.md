@@ -1,187 +1,217 @@
-# Introduction
-This project implements an execution-grounded NL→SQL assistant for the Spider dataset using:
-* a multi-agent pipeline
-* RAG over database schemas (BM25 + tuned dense retrieval)
-* SQLite execution + automatic repair loops
-* An E5 embedding model fine-tuned on Spider for improved schema retrieval
+# Spider NL2SQL
 
-# Target:
-Given an input example {question, db_id} from Spider:
-* retrieve the most relevant schema pieces.
-* generate SQL with an LLM.
-* validate SQL shape (audit / optional reprompt).
-* execute in SQLite.
-* auto-repair on errors (deterministic + LLM repair).
-* output final SQL + detailed metadata.
+An execution-grounded, multi-agent text-to-SQL system for the [Spider benchmark](https://yale-lily.github.io/spider). It combines hybrid schema retrieval, foreign-key graph expansion, a SQL-focused language model, structural checks, read-only SQLite execution, and automatic repair.
 
-# Install / setup (Kaggle)
-In a Kaggle Notebook (GPU recommended for LLM generation):
-```python
-!pip -q install transformers accelerate bitsandbytes sentencepiece sqlparse sqlglot
-!pip -q install sentence-transformers faiss-cpu rank_bm25
+The original research notebooks remain in this repository. The reusable implementation now lives in an installable Python package with typed configuration, a command-line interface, and tests.
+
+## How it works
+
+```mermaid
+flowchart LR
+    Q[Question + database ID] --> R{Retrieval router}
+    R -->|lexical match| B[BM25 schema retrieval]
+    R -->|semantic match| D[E5 + FAISS retrieval]
+    R -->|low confidence| F[Full schema fallback]
+    B --> K[Foreign-key path expansion]
+    D --> K
+    K --> G[SQL generator]
+    F --> G
+    G --> S[Shape audit and optional reprompt]
+    S --> E[Read-only SQLite execution]
+    E -->|error| X[Deterministic / LLM repair]
+    X --> E
+    E --> O[SQL + JSONL trace]
 ```
 
-# Required inputs (Kaggle datasets)
-Set paths as in the notebook:
-* Spider dataset:
-    * spider_root = `/kaggle/input/yale-universitys-spider-10-nlp-dataset/spider`
-    * contains `tables.json` and `database/`
+The pipeline is designed around one invariant: generated SQL is never treated as successful until SQLite can execute it against the target database.
 
-* Dev split:
-    * dev1_path = `/kaggle/input/dev-json-splitted-v1/.../dev_1.json`
+## Features
 
-* Tuned embedder:
-    * EMBED_MODEL = `/kaggle/input/e5model-spider-tuning/transformers/default/1`
+- Hybrid per-database retrieval with BM25 and E5 embeddings backed by FAISS
+- Confidence-based routing with a full-schema fallback
+- Foreign-key shortest-path expansion to include bridge tables and join edges
+- 4-bit loading for `XGenerationLab/XiYanSQL-QwenCoder-7B-2502`
+- English and Arabic heuristics for aggregation, grouping, uniqueness, and ranking
+- Read-only SQLite execution
+- Deterministic typo repair followed by an optional LLM repair loop
+- Batch predictions plus structured JSONL metadata and traces
+- Lightweight unit tests that do not download model weights
 
-# Model Config
-* Generator LLM:
-    * MODEL_NAME = `XGenerationLab/XiYanSQL-QwenCoder-7B-2502 (loaded in 4-bit)`
+## Repository layout
 
-* Embedder:
-    * tuned E5 (SentenceTransformers format)
-
-# Quick Run
-```python
-data_agent = DataAgent(dev1_path, tables_path)
-dev1, schema_by_db, used_db_ids = data_agent.load()
-
-llm = LLMGeneratorAgent(MODEL_NAME)
-llm.load()
-
-schema_agent = SchemaStoreAgent(schema_by_db, db_root)
-for db_id in used_db_ids:
-    schema_agent.ensure(db_id)
-    schema_agent.build_db_lexicon(db_id)
-
-retrieval_agent = RetrievalIndexAgent(schema_agent, embed_model_name=EMBED_MODEL)
-retrieval_agent.build_all(used_db_ids)
-
-fk_agent = FKBridgeAgent(schema_agent)
-join_agent = JoinPlannerAgent()
-router_agent = RetrievalRouterAgent(schema_agent, retrieval_agent, fk_agent)
-
-shape_agent = ShapeCheckerAgent()
-exec_agent = ExecutionAgent()
-det_repair = DeterministicRepairAgent(schema_by_db)
-validator = ValidatorRepairAgent(llm, schema_agent, exec_agent, det_repair)
-
-prompt_builder = PromptBuilderAgent(
-    llm=llm,
-    router=router_agent,
-    schema_agent=schema_agent,
-    value_linker=None,          # not used
-    join_hint_agent=join_agent,
-)
-
-runner = PipelineRunner(
-    llm=llm,
-    prompt_builder=prompt_builder,
-    shape_agent=shape_agent,
-    exec_agent=exec_agent,
-    det_repair=det_repair,
-    validator=validator
-)
-
-pred_path = "/kaggle/working/pred_rag_baseline_agents.sql"
-preds, meta_df = runner.run_config(
-    dev1, name="rag_baseline_agents",
-    use_value_linker=False, gated=False,
-    out_sql_path=pred_path
-)
+```text
+.
+├── src/nl2sql/                 # Installable application package
+│   ├── agents.py               # Generation, shape checks, execution, repair
+│   ├── cli.py                  # `nl2sql` command
+│   ├── config.py               # Typed configuration
+│   ├── data.py                 # Spider loaders
+│   ├── pipeline.py             # Composition and orchestration
+│   ├── retrieval.py            # BM25, dense retrieval, and routing
+│   └── schema.py               # Schema docs and foreign-key graph
+├── tests/                      # Fast unit tests
+├── final-nl2sql-multi-agent-system.ipynb
+├── Helpers/                    # Research and ablation notebooks
+├── Multi-agent-NL2SQL/         # Earlier multi-agent experiments
+├── Dataset/                    # Archived dataset artifacts
+├── pyproject.toml
+└── .env.example
 ```
 
-# Evaluation (Spider Official Script)
+## Requirements
+
+- Python 3.10 or newer
+- A Spider 1.0 checkout containing `tables.json` and `database/`
+- An NVIDIA GPU is strongly recommended for the default 7B generator
+- Enough disk space for the generator and embedding model weights
+
+The repository contains compressed dataset artifacts, not a ready-to-run Spider directory. Extract or download Spider separately and pass its root directory to the CLI.
+
+## Installation
+
+Create an isolated environment and install the project:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[models]"
+```
+
+For development tools:
+
+```bash
+python -m pip install -e ".[models,dev]"
+```
+
+`bitsandbytes` is installed only on Linux. On another platform, pass `--no-4bit` and ensure the model fits in available memory, or run the project in a Linux GPU environment such as Kaggle.
+
+## Dataset layout
+
+The path supplied as `--spider-root` must look like this:
+
+```text
+spider/
+├── tables.json
+├── dev.json
+└── database/
+    └── concert_singer/
+        └── concert_singer.sqlite
+```
+
+An embedding model may be either a Hugging Face model ID such as `intfloat/e5-small-v2` or a local Sentence Transformers checkpoint produced by the tuning notebook.
+
+## Usage
+
+### Batch prediction
+
+```bash
+nl2sql \
+  --spider-root /data/spider \
+  --embed-model intfloat/e5-small-v2 \
+  predict \
+  --input /data/spider/dev.json \
+  --output outputs/dev_predictions.sql \
+  --metadata outputs/dev_metadata.jsonl
+```
+
+Use `--limit 10` for a smoke run. The SQL output keeps exactly one line per input example, including a safe `SELECT 1` placeholder if an individual example raises an unexpected exception.
+
+### Single question
+
+```bash
+nl2sql \
+  --spider-root /data/spider \
+  query \
+  --db-id concert_singer \
+  --question "How many singers are there?"
+```
+
+Useful global options include `--model`, `--embed-model`, `--embed-device`, `--no-4bit`, and `--no-llm-repair`. Place global options before the `predict` or `query` subcommand.
+
+### Python API
+
 ```python
-gold_path = "/kaggle/working/dev1_gold.sql"
-with open(gold_path, "w", encoding="utf-8") as f:
-    for ex in dev1:
-        f.write(ex["query"].strip() + "\t" + ex["db_id"].strip() + "\n")
+from pathlib import Path
 
-!git clone -q https://github.com/taoyds/spider
+from nl2sql import RuntimeConfig, build_pipeline
+from nl2sql.data import load_spider
 
-!python spider/evaluation.py \
-  --gold  "/kaggle/working/dev1_gold.sql" \
-  --pred  "/kaggle/working/pred_rag_baseline_agents.sql" \
-  --db    "/kaggle/input/yale-universitys-spider-10-nlp-dataset/spider/database" \
-  --table "/kaggle/input/yale-universitys-spider-10-nlp-dataset/spider/tables.json" \
+runtime = RuntimeConfig(
+    spider_root=Path("/data/spider"),
+    embed_model="intfloat/e5-small-v2",
+)
+examples, schemas, database_ids = load_spider(
+    runtime.spider_root / "dev.json",
+    runtime.tables_path,
+)
+pipeline = build_pipeline(runtime, schemas, database_ids)
+result = pipeline.run("How many singers are there?", "concert_singer")
+
+print(result["final_sql"])
+print(result["status"], result["router_mode"])
+```
+
+Constructing the pipeline loads model weights and builds indexes for the supplied database IDs. For interactive workloads, construct it once and reuse it.
+
+## Outputs
+
+The batch command creates:
+
+- `*.sql`: one predicted SQL statement per line, compatible with Spider evaluation.
+- `*.jsonl`: one record per example containing status, repair method, row count, router mode, remaining shape issues, runtime error, and a stage-by-stage trace.
+
+SQLite connections use read-only mode. This prevents generated mutation statements from changing benchmark databases.
+
+## Evaluation
+
+Use the official Spider evaluator from its repository:
+
+```bash
+git clone https://github.com/taoyds/spider.git vendor/spider
+python vendor/spider/evaluation.py \
+  --gold /data/spider/dev_gold.sql \
+  --pred outputs/dev_predictions.sql \
+  --db /data/spider/database \
+  --table /data/spider/tables.json \
   --etype all
 ```
 
-# System overview (components)
-## A) Multi-agent pipeline (high level)
+Spider reports structural exact/partial matching and execution accuracy. Inspect the JSONL trace alongside aggregate metrics to distinguish retrieval, generation, shape, and execution failures.
 
-**Input**: `(question, db_id)`
+## Development
 
-**Output**: final executable SQL (+ metadata)
+Run the fast test suite and linter before committing:
 
-**Pipeline stages**:
-1. _DataAgent_ → loads dev set and schema metadata (tables.json), builds schema_by_db.
-2. _SchemaStoreAgent_ → converts schemas into retrievable documents + builds FK join graph.
-3. _RetrievalIndexAgent_ → builds:
-    * BM25 index (lexical retrieval)
-    * FAISS index using tuned E5 (dense retrieval)
-4. _RetrievalRouterAgent_ → chooses retrieval mode and builds schema context:
-    * BM25-based, dense-based, or fallback to full DDL
-5. _FKBridgeAgent_ → expands retrieved docs via FK shortest paths (adds bridge tables/edges).
-6. _JoinPlannerAgent_ → optionally formats a compact list of FK join edges as hints (disabled by default)
-7. _PromptBuilderAgent_ → composes final NL→SQL prompt using retrieved schema context.
-8. _LLMGeneratorAgent_ → loads XiYanSQL-QwenCoder (4-bit) and generates SQL, then cleans output.
-9. _ShapeCheckerAgent_ → parses SQL with sqlglot and audits expected query structure (agg/group/order/limit/distinct)
-10. _ExecutionAgent_ → runs SQL in SQLite read-only mode
-11. _DeterministicRepairAgent_ → fixes common runtime errors:
-    * unknown table / unknown column via fuzzy matching + alias mapping
-12. _ValidatorRepairAgent_ → LLM repair loop using (DDL + bad SQL + SQLite error), then re-executes
-13. _PipelineRunner_ → runs on the full dev set, saves predictions and meta logs
+```bash
+pytest
+ruff check src tests
+```
 
-## B) RAG over schemas
-Retrieval is done over schema documents, not natural language docs.
+The tests exercise SQL cleanup, shape detection, deterministic repair, schema documents, and foreign-key expansion without requiring a GPU or network access.
 
-**Document types**
-* _TABLE docs_: table name + columns (+ types) + PK + FK lines relevant to that table
-* _EDGE docs_: one doc per FK relation like A.col = B.col
+## Research notebooks
 
-**Retrieval methods**:
-* _BM25_: strong when question contains exact schema tokens
-* _Dense (tuned E5)_: strong for paraphrases / semantic match
+The notebooks are retained as reproducible research artifacts:
 
-**Routing**
+| Location | Purpose |
+|---|---|
+| `final-nl2sql-multi-agent-system.ipynb` | Canonical end-to-end experiment used to derive the package |
+| `Helpers/Ranker_Fine_Tuning.ipynb` | Spider-specific E5 retrieval tuning |
+| `Helpers/value-linker.ipynb` | Value-linking experiments |
+| `Helpers/hybrid-router-v2.ipynb` | Hybrid routing experiments |
+| `Helpers/agents_without_tuning.ipynb` | Untuned embedding baseline |
+| `Helpers/nl2sql-rag-self-repair-hr-value-linker-agent.ipynb` | RAG, repair, and high-recall value-linking experiment |
+| `Multi-agent-NL2SQL/` | Structured-message and function-calling variants |
 
-Router selects the retrieval strategy based on lexical hits + score gaps, otherwise falls back to full DDL.
+Notebook paths still target Kaggle and may contain exploratory duplication. Use the package for repeatable runs and the notebooks for experiment history.
 
-**FK expansion**
+Additional project background is available in `NL2SQL_project_documentation.pdf` and `Natural Language to SQL (NL2SQL).pptx`.
 
-Even if retrieval returns correct tables, it might miss connecting tables. FKBridgeAgent adds minimal join paths so the LLM sees a joinable subgraph.
+## Current limitations
 
-## C) Fine-tuning: tuned E5 embedder (Spider-specific)
-The fine-tuned model is: `intfloat/e5-small-v2` on Spider train examples to improve schema retrieval.
-
-**Training idea:**
-
-* Build “COLUMN docs” for each database (table.col + hints).
-* Parse gold SQL to extract used columns.
-* Train contrastively:
-    `query: <question>` <-> `passage: <column_doc>`
-* _Loss_: `MultipleNegativesRankingLoss` (in-batch negatives)
-
-**Result:**
-
-An embedding model that better aligns Spider questions with the correct schema elements.
-
-# 6) Output files
-* `pred_*.sql` -> one predicted SQL query per line
-* `pred_*_meta.csv` -> per-example metadata:
-    * router mode, retrieval stats, shape issues.
-    * execution status, repair traces, validator steps.
-* `dev1_gold.sql` -> gold SQL + db_id file for Spider evaluation
-
-# 7) Recommended defaults
-* Keep `USE_VALIDATOR_REPAIR=True` for best executable-SQL rate.
-* Use `USE_SHAPE_AUDIT=True` to analyze failures; enable reprompt only when debugging.
-* Start with `USE_JOIN_HINTS=False` and enable it only as an ablation.
-
-# 8) Evaluation notes (from Spider Official github)
-Spider evaluation reports:
-* structural matching (exact / partial), and
-* execution accuracy.
-
-Execution accuracy can have occasional false positives (same result by coincidence), so meta logs + partial metrics are important for diagnosing errors.
+- Indexes are rebuilt in memory on each process start.
+- Shape checks are heuristic and can produce false positives.
+- Successful execution does not guarantee semantic correctness.
+- The default generator is resource-intensive and has not been abstracted behind a remote inference provider.
+- The official Spider evaluator is intentionally not vendored.
